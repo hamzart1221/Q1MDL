@@ -178,6 +178,7 @@ class Simulator:
         # overtime
         away_s, home_s = res["away"].copy(), res["home"].copy()
         tied = away_s == home_s
+        res["ot"] = tied.copy()
         while tied.any():
             k = int(tied.sum())
             away_s[tied] += np.round(self.rng.normal(10.5, 3.5, k))

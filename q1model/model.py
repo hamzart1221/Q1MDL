@@ -185,8 +185,9 @@ class Model:
     def __init__(self, q1_history: pd.DataFrame, full_history: pd.DataFrame | None = None,
                  season: str | None = None, use_full: bool = True, use_matchup: bool = True,
                  use_h2h: bool = True, use_recent: bool = True, use_b2b: bool = True,
-                 pos_overrides: dict[int, str] | None = None):
+                 pos_overrides: dict[int, str] | None = None, use_wowo: bool = True):
         """Histories must contain only games BEFORE the ones being projected."""
+        self.use_wowo = use_wowo
         self.use_matchup, self.use_h2h = use_matchup, use_h2h
         self.use_recent, self.use_b2b = use_recent, use_b2b
         q1_all = add_combos(q1_history)
@@ -424,6 +425,53 @@ class Model:
         ctx._team_adj[key] = res
         return res
 
+    # ---------------------------------------------------------------- with / without
+    def sidelined(self, team: str, period: str, ctx: Context) -> list:
+        """Regular rotation players on `team` who are OUT/DOUBTFUL tonight."""
+        key = ("sidelined", team, period)
+        if key in ctx._team_adj:
+            return ctx._team_adj[key]
+        hh = self.hist[period]
+        g = hh[(hh["team"] == team) & (hh["min"] > 0)].groupby("player_id").agg(
+            games=("game_id", "nunique"), mins=("min", "mean"))
+        if period == "q1":
+            g = g[g["mins"] >= 4]
+        else:
+            g = g[g["mins"] >= 15]
+        out = [int(i) for i in g[g["games"] >= 5].index if ctx.status(i) in OUT_STATUSES]
+        names = list(self.directory.loc[[i for i in out if i in self.directory.index], "player_name"])
+        ctx._team_adj[key] = names
+        return names
+
+    def with_without(self, pid, period: str, out_names: list, stat: str, team: str):
+        """(his average WITHOUT those teammates / average WITH them, games without) or None."""
+        hh = self.hist[period]
+        names = self.directory["player_name"]
+        out_ids = set(names[names.isin(out_names)].index)
+        if not out_ids:
+            return None
+        team_games = hh[hh["team"] == team]
+        played = team_games[team_games["player_id"].isin(out_ids) & (team_games["min"] > 0)]
+        n_out = len(out_ids)
+        cnt = played.groupby("game_id")["player_id"].nunique()
+        all_in = set(cnt[cnt == n_out].index)          # every one of them played
+        any_in = set(cnt.index)                        # at least one of them played
+        me = team_games[(team_games["player_id"] == pid) & (team_games["min"] > 0)]
+        if me.empty:
+            return None
+        vals = sum(me[c] for c in components(stat))
+        wo = vals[~me["game_id"].isin(any_in)]
+        wi = vals[me["game_id"].isin(all_in)]
+        if len(wo) < config.WOWO_MIN_GAMES or len(wi) < 3 or wi.mean() < config.WOWO_MIN_AVG.get(stat, 1.5):
+            return None
+        ratio = float(np.clip(wo.mean() / wi.mean(), 0.7, 1.6))
+        # his baseline already mixes in the games without them (more so if they were recent):
+        # only the part of the split the baseline doesn't already reflect is new information
+        is_wo = (~me.sort_values("game_date")["game_id"].isin(any_in)).to_numpy()
+        f_mix = 0.5 * is_wo.mean() + 0.5 * is_wo[-10:].mean()
+        corr = ratio / (1 + f_mix * (ratio - 1))
+        return corr, int(len(wo))
+
     # ---------------------------------------------------------------- project
     def project(self, player, opp: str, stat: str, period: str = "q1",
                 minutes: float | None = None, ctx: Context | None = None,
@@ -476,6 +524,19 @@ class Model:
             season_part += p[f"season_rate_{s}"]
             form_part += p[f"rate_{s}"]
             mfs.append(mf); hfs.append(hf); bfs.append(b); ufs.append(u)
+        # how he ACTUALLY played without tonight's missing teammates (when there are enough games):
+        # blend that real split in place of the model's generic estimate of the injury boost
+        wowo, wowo_n = 1.0, 0
+        sidelined = self.sidelined(p["team"], period, ctx) if ctx is not None else []
+        sidelined = [n for n in sidelined if n != p["player_name"]]
+        if sidelined and minutes is None and self.use_wowo:
+            got = self.with_without(pid, period, sidelined, stat, p["team"])
+            if got is not None:
+                emp, wowo_n = got
+                model_total = (mins / base_min if base_min > 0 else 1.0) * float(np.mean(ufs))
+                w = wowo_n / (wowo_n + config.WOWO_SHRINK_GAMES)
+                wowo = float((emp / max(model_total, 1e-6)) ** w)
+                mean *= wowo
         if status in OUT_STATUSES:
             mean = 0.0
 
@@ -500,7 +561,7 @@ class Model:
             "b2b": b2b, "opp_b2b": opp_b2b, "b2b_factor": float(np.mean(bfs)),
             "status": status, "injury_boost": float(np.mean(ufs)),
             "minutes_boost": mins - base_min if adj and minutes is None else 0.0,
-            "teammates_out": teammates_out,
+            "teammates_out": teammates_out, "wowo_factor": wowo, "wowo_games": wowo_n,
             "games": int(p["games"]), "start_rate_last10": float(p["start_rate_last10"]),
             "alpha": effective_alpha(self.alpha[period][stat], max(mean, 0.05),
                                      p["games"] + p["prior_games"]),

@@ -31,6 +31,9 @@ def _profile(base: pd.DataFrame) -> pd.DataFrame:
     return prof
 
 
+RECENT_STARTS = 5
+
+
 def assign(q1: pd.DataFrame | None, full: pd.DataFrame | None,
            overrides: dict[int, str] | None = None) -> tuple[pd.Series, pd.Series]:
     """Returns (primary position per player_id, position per (game_id, player_id) start)."""
@@ -38,7 +41,7 @@ def assign(q1: pd.DataFrame | None, full: pd.DataFrame | None,
     prof = _profile(base)
 
     # starters with a G/F/C slot, from either table (dedupe by game/player)
-    frames = [t[t["pos"].isin(["G", "F", "C"])][["game_id", "team", "player_id", "pos"]]
+    frames = [t[t["pos"].isin(["G", "F", "C"])][[c for c in ("game_id", "game_date", "team", "player_id", "pos") if c in t]]
               for t in (q1, full) if t is not None and len(t)]
     st = pd.concat(frames, ignore_index=True).drop_duplicates(["game_id", "player_id"])
     st = st.merge(prof[["ast_r", "reb_r"]], left_on="player_id", right_index=True, how="left")
@@ -54,7 +57,9 @@ def assign(q1: pd.DataFrame | None, full: pd.DataFrame | None,
                            ["PG", "SG", "PF", "SF"], default="C")
     game_pos = st.set_index(["game_id", "player_id"])["pos5"]
 
-    primary = st.groupby("player_id")["pos5"].agg(lambda s: s.mode().iat[0])
+    # his CURRENT role: most common position over his last 5 starts (roles change with injuries/trades)
+    recent = st.sort_values("game_date").groupby("player_id").tail(RECENT_STARTS) if "game_date" in st else st
+    primary = recent.groupby("player_id")["pos5"].agg(lambda s: s.iloc[::-1].mode().iat[0])
 
     # bench-only players: nearest starter-position profile
     feats = ["ast_r", "reb_r", "fg3_r"]

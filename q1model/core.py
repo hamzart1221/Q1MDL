@@ -103,6 +103,8 @@ class Core:
         self.table = data.load_table(self.data_dir)
         self.full_table = data.load_full_table(self.data_dir)
         self.model = Model(self.table, self.full_table, pos_overrides=self._pos_overrides())
+        from . import learn
+        self.calibrator = learn.load(self.data_dir)
         last = self.table["game_date"].max().strftime("%b %d, %Y")
         full = ("full-game stats loaded" if self.model.has_full else
                 "no full-game stats yet (run Update stats)")
@@ -122,6 +124,18 @@ class Core:
 
     def update_stats(self, progress=None, seasons=None) -> str:
         data.update(seasons or [current_season()], self.data_dir, progress=progress)
+        # shot charts / assists / rebounds (ESPN play-by-play) and play types (NBA tracking)
+        say = (lambda m: progress(0, 1, m)) if progress else (lambda m: None)
+        try:
+            from . import pbp
+            say(pbp.update(self.data_dir, progress=say))
+        except Exception as e:  # noqa: BLE001 - extras never block the main update
+            say(f"Play-by-play skipped: {e}")
+        try:
+            from .tendencies import update_playtypes
+            say(update_playtypes(self.data_dir, current_season(), progress=say))
+        except Exception as e:  # noqa: BLE001
+            say(f"Play types skipped: {e}")
         return self.load_model()
 
     def make_demo(self) -> str:
@@ -322,6 +336,72 @@ class Core:
         out.append("(Defense ranks are this season's ranks as of today.)")
         return out
 
+    # ------------------------------------------------------------- tendencies + graphics
+    @property
+    def tendencies(self):
+        """Play-by-play tendency engine (reloaded when new games are downloaded)."""
+        from . import pbp
+        from .tendencies import Tendencies
+        folder = Path(self.data_dir) / "pbp"
+        stamp = (len(list(folder.glob("*.csv"))), max((f.stat().st_mtime for f in folder.glob("*.csv")), default=0)) \
+            if folder.exists() else (0, 0)
+        if getattr(self, "_tend_stamp", None) != stamp:
+            ev = pbp.load(self.data_dir)
+            self._tend = Tendencies(ev, self.data_dir) if len(ev) else None
+            self._tend_stamp = stamp
+        return self._tend
+
+    def tendency(self, player: str, opp: str, last_games: int | None = None):
+        T = getattr(self, "_tend_override", None) or self.tendencies
+        if T is None:
+            return None
+        opp = team_abbr(opp) or str(opp).strip().upper()
+        return T.matchup(player, opp, last_games)
+
+    def update_pbp(self, progress=None) -> str:
+        from . import pbp
+        return pbp.update(self.data_dir, progress=progress or (lambda m: None))
+
+    def visual_rows(self, player: str, opp: str, period: str = "full", line: float | None = None,
+                    line_stat: str = "pts", day=None,
+                    stats=("pts", "reb", "ast", "fg3m", "pra")) -> list[dict]:
+        """Rows for the green/red stat bars: projection, average, line, chance of the over, matchup rank."""
+        import math
+        period = check_period(period)
+        opp = team_abbr(opp) or str(opp).strip().upper()
+        ctx = self.context(day)
+        try:
+            ranks = self.rankings_all("full" if self.model.has_full else period)
+        except RuntimeError:
+            ranks = {}
+        rows = []
+        for s in stats:
+            if s in self.model.missing.get(period, set()):
+                continue
+            r = self.model.project(player, opp, s, period, ctx=ctx)
+            if line is not None and s == line_stat:
+                L = float(line)
+            else:                       # a book-style line: his season median, on the .5
+                tbl = self.full_table if period == "full" and self.full_table is not None else self.table
+                g = tbl[(tbl["player_id"] == r["player_id"]) & (tbl["min"] > 0)]
+                from .model import components
+                vals = sum(g[c] for c in components(s)) if len(g) else pd.Series([r["season_avg"]])
+                med = float(np.median(vals))
+                L = med - 0.5 if med == int(med) else math.floor(med) + 0.5
+                L = max(L, 0.5)
+            p_over = prob_over_under(r["mean"], r["alpha"], L)[0]
+            rk = None
+            if ranks and s in ranks:
+                try:
+                    rk = int(ranks[s][1].loc[opp, r["pos"]])
+                except (KeyError, ValueError):
+                    rk = None
+            rows.append(dict(stat=s, proj=float(r["mean"]), season=float(r["season_avg"]), line=L,
+                             p_over=float(p_over), matchup=float(r.get("matchup_factor", 1.0)), rank=rk))
+        if line is not None and line_stat not in [x["stat"] for x in rows] and line_stat in ALL_STATS:
+            rows += self.visual_rows(player, opp, period, line, line_stat, day, stats=(line_stat,))
+        return rows
+
     def player_card(self, player: str, opp: str, period: str = "full",
                     minutes: float | None = None, day=None) -> dict:
         """Numbers for the player card at the top of Player Lookup."""
@@ -374,6 +454,12 @@ class Core:
                 out.append("MODEL'S TAKE")
                 out += ["  " + ln if ln else "" for ln in take.splitlines()]
                 out.append("")
+                try:
+                    td = self.tendency(r["player_name"], r["opp"])
+                    if td is not None and td.games:
+                        out += self.tendencies.summary_text(td) + [""]
+                except Exception:  # noqa: BLE001 - tendencies are extra; never break the lookup
+                    pass
                 out.append("=" * 82)
                 tags = []
                 if r["status"]:
@@ -482,7 +568,7 @@ class Core:
         """Tonight's situation: injuries mapped to players, date for back-to-backs."""
         d = pd.Timestamp(day or date.today()).normalize()
         statuses, notes = {}, {}
-        if self.model is not None:
+        if self.model is not None and not getattr(self, "ignore_injuries", False):
             for _, r in self.injuries.combined().iterrows():
                 try:
                     pid = self.model.find_player(r["player"])
@@ -677,25 +763,37 @@ class Core:
         val, mins = float(games[stat].sum()), float(games["min"].sum())
         return (val + rate * shrink) / (rate * (mins + shrink)), len(games)
 
+    def team_top_picks(self, day=None, n: int = 5) -> tuple[pd.DataFrame, str]:
+        """Top n over/under picks for every team playing, with reasons (see teampicks.py)."""
+        from . import teampicks
+        return teampicks.team_top_picks(self, day or date.today(), n)
+
     def favorite_picks(self, day=None, n: int = 10) -> tuple[pd.DataFrame, str]:
         """7-10 favorite full-game overs AND 7-10 favorite unders: 30+ projected minutes, a favorable matchup, his own
         back-to-back history (when it applies) and how he's done vs teams like tonight's opponent."""
+        c, msg, ctx = self.fav_candidates(day)
+        if c.empty:
+            return c, msg
+        return self._pick_favorites(c, msg, ctx, n)
+
+    def fav_candidates(self, day=None, min_minutes: float | None = None):
+        """Every (player, stat) on the slate with the Favorite Picks factors. -> (frame, msg, ctx)"""
+        min_minutes = self.FAV_MIN_MINUTES if min_minutes is None else min_minutes
         if self.model is None:
             raise RuntimeError("Load stats first (Stats tab → Update stats).")
         if not self.model.has_full:
             raise RuntimeError("Favorite Picks needs full-game stats - click Update stats.")
         sl, msg = self.slate(day, "full")
+        ctx = self.context(day)
         if sl.empty:
-            return pd.DataFrame(), msg
+            return pd.DataFrame(), msg, ctx
         h = self.model.hist["full"]
         h = h.assign(pra=h["pts"] + h["reb"] + h["ast"]) if "pra" not in h else h
-        tbl = self.model.players["full"]
-        ctx = self.context(day)
         sim_cache = {}
         cand = []
         for r in sl.itertuples(index=False):
             r = r._asdict()
-            if str(r["status"]) in OUT_STATUSES or r["minutes"] <= self.FAV_MIN_MINUTES:
+            if str(r["status"]) in OUT_STATUSES or r["minutes"] <= min_minutes:
                 continue
             try:
                 pid = self.model.find_player(r["player"])
@@ -734,8 +832,31 @@ class Core:
                                  form=r[f"ff_{s}"], teammates_out=r["teammates_out"],
                                  inj=r[f"uf_{s}"], score=score, pid=pid))
         if not cand:
-            return pd.DataFrame(), msg + " - no one projected for 30+ minutes."
+            return pd.DataFrame(), msg + f" - no one projected for {min_minutes:.0f}+ minutes.", ctx
         c = pd.DataFrame(cand)
+        c["tend_f"] = self._tend_factors(c)
+        return c, msg, ctx
+
+    def _tend_factors(self, c: pd.DataFrame) -> list:
+        """Play-by-play tendency matchup factor for each candidate row (1.0 when unknown)."""
+        out, cache = [], {}
+        for player, opp, stat in zip(c["player"], c["opp"], c["stat"]):
+            key = (player, opp)
+            if key not in cache:
+                try:
+                    t = self.tendency(player, opp)
+                    cache[key] = t.factors if t is not None and t.games else {}
+                except Exception:  # noqa: BLE001
+                    cache[key] = {}
+            f = cache[key]
+            if stat == "pra":
+                vals = [f[k] for k in ("pts", "reb", "ast") if k in f]
+                out.append(float(np.mean(vals)) if vals else 1.0)
+            else:
+                out.append(float(f.get(stat, 1.0)))
+        return out
+
+    def _pick_favorites(self, c: pd.DataFrame, msg: str, ctx, n: int = 10):
 
         c["side"] = "over"
         u = c.copy()
@@ -813,6 +934,16 @@ class Core:
             chances.append(chance)
         picks["target"] = targets
         picks["chance"] = chances
+        picks["raw_chance"] = chances
+        cal = getattr(self, "calibrator", None)
+        if cal is not None and cal.active:
+            # machine-learned correction: what picks like this have ACTUALLY hit
+            p_over_t = np.where(picks["side"] == "over", picks["raw_chance"], 1 - picks["raw_chance"])
+            cal_over = cal.prob_over(picks.assign(p_over=p_over_t))
+            picks["chance"] = np.where(picks["side"] == "over", cal_over, 1 - cal_over)
+            picks = picks[picks["chance"] >= 0.5].copy()
+            picks = picks.sort_values(["side", "chance"], ascending=[True, False])
+            picks["rank"] = picks.groupby("side").cumcount() + 1
         picks["pick"] = [f"{side.title()} {t:g} {STAT_LABELS[s].lower()}"
                          for side, t, s in zip(picks["side"], picks["target"], picks["stat"])]
         picks["why"] = [self._fav_why(r) for r in picks.to_dict("records")]
@@ -879,6 +1010,13 @@ class Core:
             return pd.DataFrame(), f"No games scheduled ({src})."
         res = Simulator(self.model, self.context(day)).run_games(games, int(n))
         return res, f"{len(games)} games, {int(n):,} simulations each ({src})"
+
+    def game_breakdown(self, away: str, home: str, day=None, n: int = 2000) -> dict:
+        """Detailed look inside one game's simulations (see gameview.py)."""
+        if self.model is None:
+            raise RuntimeError("Load stats first (Stats tab → Update stats).")
+        from .gameview import game_breakdown
+        return game_breakdown(self, away, home, day, int(n))
 
     def simulate_parlay(self, legs: list[dict], day=None, n: int = config.SIM_DEFAULT_RUNS,
                         odds=None) -> dict:

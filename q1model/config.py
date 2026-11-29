@@ -95,3 +95,9 @@ MIN_EDGE = 0.03                  # and >= 3 pts of probability over the no-vig p
 REQUEST_PAUSE_SEC = 0.7          # stats.nba.com throttles fast clients
 REQUEST_TIMEOUT_SEC = 30
 REQUEST_RETRIES = 3
+
+
+# ---- with / without teammates (real splits blended into injury boosts)
+WOWO_MIN_GAMES = 3          # need at least this many games without the teammate(s)
+WOWO_SHRINK_GAMES = 8.0     # weight = games / (games + 8): 3 games -> 27%, 8 games -> 50%
+WOWO_MIN_AVG = {"stl": 0.8, "blk": 0.8, "fg3m": 1.0, "sb": 1.2}   # skip tiny stats (too noisy)
